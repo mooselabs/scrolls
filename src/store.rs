@@ -1,5 +1,8 @@
 //! Typed knowledge changes, reads and graph assembly, independent of the backend.
-pub use crate::review::{OperationContext, RecoveryRequest, ReviewRequest};
+pub use crate::review::{
+    OperationContext, RecoveryRequest, ReviewRequest, acceptance_result, dry_run_result,
+    receipt_changes, receipt_result,
+};
 use crate::{model::*, source_import};
 use anyhow::Result;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -77,7 +80,8 @@ impl RowChange {
     }
 }
 
-pub(crate) fn alias_result(mut result: Value, allocated: &AliasAllocations) -> Value {
+/// Add alias allocations to the write result when any were assigned.
+pub fn alias_result(mut result: Value, allocated: &AliasAllocations) -> Value {
     if !allocated.is_empty() {
         result["allocated_aliases"] = serde_json::json!(allocated);
     }
@@ -207,7 +211,8 @@ impl ChangeSet {
     pub fn extend(&mut self, other: Self) {
         self.changes.extend(other.changes);
     }
-    pub(crate) fn changes_graph(&self) -> bool {
+    /// Whether the change-set touches graph rows or the ontology.
+    pub fn changes_graph(&self) -> bool {
         self.changes.iter().any(|c| match c {
             Change::Put { table, id, .. } | Change::Insert { table, id, .. } => {
                 matches!(
@@ -218,9 +223,9 @@ impl ChangeSet {
             Change::DeleteEdge { .. } => true,
         })
     }
-    /// Apply typed after-images under the local store lock, avoiding another set
-    /// of Dolt processes. Identity checks match graph assembly from stored rows.
-    pub(crate) fn candidate(&self, before: &Graph) -> Result<Graph> {
+    /// Apply typed after-images to a graph. Identity checks match graph assembly
+    /// from stored rows. Backends still own publication and atomic validation.
+    pub fn candidate(&self, before: &Graph) -> Result<Graph> {
         let mut graph = before.clone();
         for change in &self.changes {
             let (table, id, payload) = match change {
@@ -335,8 +340,20 @@ pub trait KnowledgeStore {
     }
     /// Select main or a public proposal as the session's current view.
     fn select_branch(&self, branch: &str) -> Result<()>;
-    /// Preserve the shared receipt/recovery envelope for an importer response.
-    fn receipt_response(&self, data: Value, branch: &str) -> Result<Value>;
+    /// Wrap the result of a proposal, receipt replay or resumed operation at
+    /// the appropriate ref. Shared Dolt also uses this for import responses.
+    fn receipt_response(&self, data: Value, fallback: &str) -> Result<Value> {
+        let branch = if let Some(branch) = data["branch"].as_str() {
+            branch
+        } else if data["proposal"]["status"] == "rejected" {
+            data["proposal"]["branch"].as_str().unwrap_or(fallback)
+        } else {
+            fallback
+        }
+        .to_owned();
+        let revision = self.head(&branch)?;
+        Ok(crate::review::wrap_at(data, &branch, &revision))
+    }
     fn check_import_reservation(&self, source: &str, op: &str) -> Result<()>;
     fn check_identity(&self, op: &str, hash: &str) -> Result<()>;
     fn check_bootstrap_ready(&self) -> Result<()>;
@@ -370,6 +387,9 @@ pub trait KnowledgeStore {
         proposal: &Proposal,
         result: &Value,
     ) -> Result<Value>;
+    /// Validate with `validate` while `rows` and `one` with `at: None` expose
+    /// the uncommitted merged view and `main` still resolves to its old head.
+    /// Keep publication and the receipt atomic, including on validation errors.
     fn accept(
         &self,
         context: &OperationContext,

@@ -443,6 +443,15 @@ The README's onboarding structure is inspired by the
 [Beads README](https://github.com/steveyegge/beads/blob/main/README.md); the commands
 and support boundaries above describe Scrolls.
 
+## Embedding Scrolls
+
+A Rust host can call `scrolls::app::run_on_store` with a parsed `cli::Cli`,
+its opened `KnowledgeStore`, a work-reference adapter, and its tenant. The
+entry point runs knowledge reads, writes and proposal review with optional
+host credential verification. Hosted reads include consumption details for the
+host's event log. See the [design guide](docs/design.md) for the supported
+commands and backend requirements.
+
 ## Store tenant
 
 A standalone Scrolls store, whether local or shared Dolt, serves one tenant

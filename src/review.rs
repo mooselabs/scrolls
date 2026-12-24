@@ -1,11 +1,12 @@
 //! Engine review validation and operation input, independent of CLI parsing.
 use crate::{
-    model::{Graph, Role, TenantId, now},
+    model::{Graph, Proposal, Role, TenantId, now},
     policy,
-    store::{Change, ChangeSet, KnowledgeStore},
+    store::{self, AliasAllocations, Change, ChangeSet, KnowledgeStore},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 pub struct OperationContext {
     pub tenant: TenantId,
@@ -64,7 +65,8 @@ pub(crate) fn receipt_payload(
     })
 }
 
-pub(crate) fn receipt_changes(context: &OperationContext, result: &Value) -> Result<ChangeSet> {
+/// Build the operation receipt rows to commit atomically with a write.
+pub fn receipt_changes(context: &OperationContext, result: &Value) -> Result<ChangeSet> {
     let actor = context
         .actor
         .as_deref()
@@ -83,6 +85,50 @@ pub(crate) fn receipt_changes(context: &OperationContext, result: &Value) -> Res
         &payload,
     )?))
 }
+/// Wrap a proposed operation result for a dry run.
+pub fn dry_run_result(result: Value) -> Value {
+    json!({"dry_run":true,"result":result})
+}
+
+/// Read an operation receipt and refuse reuse of its ID with a different fingerprint.
+pub fn receipt_result(payload: &str, op_id: &str, args_hash: &str) -> Result<Value> {
+    let receipt: Value = serde_json::from_str(payload)?;
+    anyhow::ensure!(
+        receipt["args_hash"] == args_hash,
+        "--op-id {op_id} was already used with different arguments or attribution"
+    );
+    Ok(receipt["result"].clone())
+}
+
+/// Build the result of a validated acceptance, including the original token.
+pub fn acceptance_result(
+    context: &OperationContext,
+    proposal: &Proposal,
+    (base, proposal_revision): (&str, &str),
+    allocated: &AliasAllocations,
+) -> Result<Value> {
+    let token = context
+        .review
+        .as_ref()
+        .context("not a review decision")?
+        .token
+        .as_deref()
+        .context("review acceptance requires its original token")?;
+    if context.dry_run {
+        return Ok(json!({
+            "dry_run":true,"validated":true,"proposal":proposal.branch,"base":base,
+            "validated_base":base,"proposal_revision":proposal_revision,"review_token":token,
+        }));
+    }
+    Ok(store::alias_result(
+        json!({
+            "proposal":proposal,"op_id":context.op_id,"validated_base":base,
+            "proposal_revision":proposal_revision,"review_token":token,
+        }),
+        allocated,
+    ))
+}
+
 pub(crate) fn wrap(store: &dyn KnowledgeStore, data: Value, branch: &str) -> Result<Value> {
     Ok(wrap_at(data, branch, &store.revision()?))
 }
@@ -123,4 +169,32 @@ pub(crate) fn validate_review_candidate(
         );
     }
     Ok(())
+}
+
+/// Validate the backend's uncommitted merged view before publishing it.
+pub(crate) fn validate_merged_review(
+    store: &dyn KnowledgeStore,
+    main: &Graph,
+    authority: (&str, Role),
+    work: &dyn crate::work_ref::Adapter,
+) -> Result<()> {
+    let merged = store::graph(store, store.tenant(), None)?;
+    crate::markdown_import::health(store, &merged, None)?;
+    crate::source_import::health(&merged, &store::import_files(store, None)?)?;
+
+    let main_guards = store
+        .rows("metadata", Some("main"))?
+        .into_iter()
+        .filter_map(|(key, _)| key.starts_with("guard:").then_some(key))
+        .collect::<BTreeSet<_>>();
+    let mut requirements = vec![];
+    for (key, payload) in store.rows("metadata", None)? {
+        if key.starts_with("guard:") && !main_guards.contains(&key) {
+            requirements.extend(serde_json::from_str::<Vec<crate::mutation::Requirement>>(
+                &payload,
+            )?);
+        }
+    }
+    let routing = store::one(store, "metadata", "routing", None)?.unwrap_or(json!({}));
+    validate_review_candidate(main, &merged, &requirements, &routing, authority, work)
 }

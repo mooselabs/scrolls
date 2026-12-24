@@ -886,10 +886,6 @@ impl Store {
             literal(revision)
         ))?.into_iter().map(|row| Ok(serde_json::from_value(row)?)).collect()
     }
-    /// Dolt-only review guard spanning the current working set and main.
-    pub(crate) fn merged_review_guards(&self) -> Result<Vec<Value>> {
-        self.sql("SELECT payload FROM metadata WHERE id LIKE 'guard:%' AND id NOT IN (SELECT id FROM metadata AS OF 'main' WHERE id LIKE 'guard:%')")
-    }
     pub fn receipt(&self, op: &str, hash: &str) -> Result<Option<Value>> {
         if self.is_shared() {
             shared_review::check_identity(self, op, hash)?;
@@ -926,12 +922,8 @@ impl Store {
             .collect();
         let mut result = None;
         for row in self.sql(&queries.join(" UNION ALL "))? {
-            let r: Value =
-                serde_json::from_str(row["payload"].as_str().context("operation payload")?)?;
-            if r["args_hash"] != hash {
-                bail!("--op-id {op} was already used with different arguments or attribution");
-            }
-            result = Some(r["result"].clone());
+            let payload = row["payload"].as_str().context("operation payload")?;
+            result = Some(crate::review::receipt_result(payload, op, hash)?);
         }
         if self.is_shared() && result.is_some() {
             shared_review::verify_receipt(self, op, hash)?;
@@ -1105,7 +1097,7 @@ impl KnowledgeStore for Store {
             result["branch"] = json!(name);
             if context.dry_run {
                 s.checkout(name)?;
-                return Ok(json!({"dry_run":true,"result":result}));
+                return Ok(crate::review::dry_run_result(result));
             }
             return shared_review::reject(s, context, proposal, &result);
         }
@@ -1116,7 +1108,7 @@ impl KnowledgeStore for Store {
             s.commit(&changes, &format!("reject {name}: {reason}"), who)?;
         }
         Ok(if context.dry_run {
-            json!({"dry_run":true,"result":result})
+            crate::review::dry_run_result(result)
         } else {
             result
         })
@@ -1137,11 +1129,10 @@ impl KnowledgeStore for Store {
         let s = self;
         let mut proposal = proposal.clone();
         let name = proposal.branch.clone();
-        let (base, proposal_revision) = revisions;
+        let (base, _) = revisions;
         let who = context.actor.as_deref().context("actor")?;
-        let op = context.op_id.as_str();
         let review = context.review.as_ref().context("not a review decision")?;
-        let token = review
+        review
             .token
             .as_deref()
             .context("review acceptance requires its original token")?;
@@ -1167,16 +1158,12 @@ impl KnowledgeStore for Store {
             s.check_graph(&main, &candidate)?;
             validate()?;
             if context.dry_run {
-                return Ok(
-                    json!({"dry_run":true,"validated":true,"proposal":name,"base":base,"validated_base":base,"proposal_revision":proposal_revision,"review_token":token}),
-                );
+                return crate::review::acceptance_result(context, &proposal, revisions, &allocated);
             }
             proposal.status = "accepted".into();
             proposal.reason = reason.map(str::to_string);
-            let result = crate::store::alias_result(
-                json!({"proposal":proposal,"op_id":op,"validated_base":base,"proposal_revision":proposal_revision,"review_token":token}),
-                &allocated,
-            );
+            let result =
+                crate::review::acceptance_result(context, &proposal, revisions, &allocated)?;
             let mut changes = ChangeSet::from(Change::put("metadata", &name, &proposal)?);
             changes.extend(crate::review::receipt_changes(context, &result)?);
             s.commit(&changes, &format!("accept {name} by {who}"), who)?;
@@ -1259,27 +1246,11 @@ pub(crate) fn validate_merged_review(
     who: &str,
     role: Role,
 ) -> Result<()> {
-    let merged = s.graph()?;
-    crate::markdown_import::health(s, &merged, None)?;
-    crate::source_import::health(&merged, &s.import_files()?)?;
-    let mut requirements = vec![];
-    for row in s.merged_review_guards()? {
-        requirements.extend(serde_json::from_str::<Vec<crate::mutation::Requirement>>(
-            row["payload"].as_str().context("guard payload")?,
-        )?);
-    }
-    let routing = s.one::<Value>("metadata", "routing")?.unwrap_or(json!({}));
-    crate::review::validate_review_candidate(
+    crate::review::validate_merged_review(
+        s,
         main_graph,
-        &merged,
-        &requirements,
-        &routing,
         (who, role),
-        &if s.is_shared() {
-            crate::beads::Local::default()
-        } else {
-            crate::beads::Local::load(&s.root)?
-        },
+        &crate::beads::Local::default(),
     )
 }
 
