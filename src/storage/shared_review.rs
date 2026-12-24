@@ -1163,19 +1163,17 @@ pub(crate) fn accept(
     let (allocated, alias_changes) =
         dry_candidate(s, main, base, proposal_revision, &ours, &merged, context)?;
     if context.dry_run {
-        return Ok(
-            json!({"dry_run":true,"validated":true,"proposal":p.branch,"base":base,"validated_base":base,"proposal_revision":proposal_revision,"review_token":token(context)?}),
-        );
+        token(context)?;
+        return crate::review::acceptance_result(context, p, revisions, &allocated);
     }
     let mut proposal = p.clone();
     proposal.status = "accepted".into();
     if let Some(review) = &context.review {
         proposal.reason = review.reason.clone();
     }
-    let result = crate::store::alias_result(
-        json!({"branch":"main","proposal":proposal,"op_id":op,"validated_base":base,"proposal_revision":proposal_revision,"review_token":token(context)?}),
-        &allocated,
-    );
+    token(context)?;
+    let mut result = crate::review::acceptance_result(context, &proposal, revisions, &allocated)?;
+    result["branch"] = json!("main");
     let sql = alias_changes.to_sql()
         + &super::put("metadata", &p.branch, &proposal)?
         + &crate::review::receipt(context, &result)?;

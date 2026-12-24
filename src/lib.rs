@@ -2,6 +2,7 @@ pub mod app;
 pub mod beads;
 pub mod cli;
 pub mod credential;
+mod hosted;
 pub mod import;
 mod label;
 pub mod model;

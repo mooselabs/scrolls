@@ -1,142 +1,46 @@
 use crate::{
     cli::*,
-    credential::{self, Authorization, CredentialVerifier, LabelMove},
+    credential::{Authorization, CredentialVerifier},
+    hosted::{self, Command as KnowledgeCommand, Inputs, Mode, ReadMetadata, actor},
     model::*,
-    policy, query,
-    review::{receipt_changes, wrap, wrap_at},
-    storage::{self, Store, validate_merged_review},
-    store::{Change, ChangeSet, KnowledgeStore, ProposalWrite},
+    policy,
+    review::{OperationContext, dry_run_result, receipt_changes, wrap, wrap_at},
+    storage::{self, Store},
+    store::{Change, ChangeSet, KnowledgeStore},
+    work_ref::Adapter,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeSet,
-    fs,
-    io::{IsTerminal, Read, Write},
-    process::Command,
-};
-fn body(args: &Body, initial: &str, edit: bool) -> Result<(String, bool)> {
-    if let Some(b) = &args.body {
-        return Ok((b.clone(), true));
+use std::{fs, io::Write, process::Command};
+
+fn edit_in_editor(initial: &str) -> Result<String> {
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .context("set VISUAL/EDITOR or pass --body-file")?;
+    let words = shell_words::split(&editor)?;
+    let Some((program, args)) = words.split_first() else {
+        bail!("empty editor")
+    };
+    let mut file = tempfile::Builder::new().suffix(".md").tempfile()?;
+    file.write_all(initial.as_bytes())?;
+    if !Command::new(program)
+        .args(args)
+        .arg(file.path())
+        .status()?
+        .success()
+    {
+        bail!("editor failed; no write committed")
     }
-    if let Some(path) = &args.body_file {
-        if path.as_os_str() != "-" {
-            return Ok((fs::read_to_string(path)?, true));
-        }
-    }
-    if args.editor || (edit && std::io::stdin().is_terminal()) {
-        let editor = std::env::var("VISUAL")
-            .or_else(|_| std::env::var("EDITOR"))
-            .context("set VISUAL/EDITOR or pass --body-file")?;
-        let words = shell_words::split(&editor)?;
-        let Some((program, args)) = words.split_first() else {
-            bail!("empty editor")
-        };
-        let mut file = tempfile::Builder::new().suffix(".md").tempfile()?;
-        file.write_all(initial.as_bytes())?;
-        if !Command::new(program)
-            .args(args)
-            .arg(file.path())
-            .status()?
-            .success()
-        {
-            bail!("editor failed; no write committed")
-        }
-        return Ok((fs::read_to_string(file.path())?, true));
-    }
-    if !std::io::stdin().is_terminal() {
-        let mut text = String::new();
-        std::io::stdin().read_to_string(&mut text)?;
-        if !text.is_empty() || args.body_file.is_some() {
-            return Ok((text, true));
-        }
-    }
-    Ok((initial.into(), false))
-}
-fn actor(cli: &Cli) -> Result<&str> {
-    let a = cli
-        .actor
-        .as_deref()
-        .context("writes require --actor NAME (or SCROLLS_ACTOR); --role defaults to agent")?;
-    if a.trim().is_empty() || a.contains(['\n', '\r', '<', '>']) {
-        bail!("actor must be a non-empty single-line name without angle brackets")
-    }
-    Ok(a)
-}
-impl Cli {
-    pub(crate) fn operation_context(
-        &self,
-        tenant: &TenantId,
-        op: &str,
-        hash: &str,
-        role: Role,
-    ) -> Result<crate::review::OperationContext> {
-        use crate::review::{OperationContext, RecoveryRequest, ReviewRequest};
-        let review = match &self.command {
-            Cmd::Review {
-                action,
-                review_token,
-                reason,
-                ..
-            } => Some(ReviewRequest {
-                action: action.clone(),
-                token: review_token.clone(),
-                reason: reason.clone(),
-            }),
-            _ => None,
-        };
-        let recovery = match &self.command {
-            Cmd::Recover {
-                operation,
-                abandon,
-                resume,
-                reason,
-            } => Some(RecoveryRequest {
-                operation: operation.clone(),
-                abandon: *abandon,
-                resume: *resume,
-                reason: reason.clone(),
-            }),
-            _ => None,
-        };
-        Ok(OperationContext {
-            tenant: tenant.clone(),
-            op_id: op.into(),
-            args_hash: hash.into(),
-            explicit_op_id: self.op_id.is_some(),
-            actor: self.actor.clone(),
-            role,
-            dry_run: self.dry_run,
-            command: serde_json::to_value(&self.command)?,
-            review,
-            recovery,
-        })
-    }
+    Ok(fs::read_to_string(file.path())?)
 }
 
-struct OperationInputs {
-    body_value: Option<String>,
+struct DoltInputs {
+    command: Inputs,
     imported: Option<crate::import::Imported>,
-    file_content: Option<String>,
-    hash: String,
-    resolved_record: Option<String>,
     publication_revision: Option<String>,
 }
 
-fn operation_inputs(cli: &Cli, graph: Option<&Graph>) -> Result<OperationInputs> {
-    let mut body_value = None;
-    let mut body_supplied = true;
-    match &cli.command {
-        Cmd::New(n) => body_value = Some(body(&n.body, "", false)?.0),
-        Cmd::Edit { id, body: b, .. } => {
-            let graph = graph.context("edit requires a graph snapshot")?;
-            let id = graph.resolve(id)?;
-            let (value, supplied) = body(b, &graph.records[&id].body, true)?;
-            body_value = Some(value);
-            body_supplied = supplied;
-        }
-        _ => {}
-    }
+fn operation_inputs(cli: &Cli, graph: Option<&Graph>) -> Result<DoltInputs> {
     let imported = if let Cmd::Import {
         command: ImportCommand::Markdown { dir, rev },
     } = &cli.command
@@ -145,55 +49,29 @@ fn operation_inputs(cli: &Cli, graph: Option<&Graph>) -> Result<OperationInputs>
     } else {
         None
     };
-    let file_content = match &cli.command {
-        Cmd::Batch { file }
-        | Cmd::Schema {
-            command: SchemaCommand::Apply { file, .. },
-        } => Some(fs::read_to_string(file)?),
-        _ => None,
-    };
-    // Fingerprint effective bodies, not only stdin/file paths. Output flags and op-id are not arguments.
-    let mut fingerprint = json!({"command":cli.command,"body":if cli.connection.is_some() && !body_supplied {None} else {body_value.as_ref()},"actor":cli.actor,"role":cli.role,"proposal":cli.proposal,"source_commit":imported.as_ref().map(|i|&i.info.commit)});
-    if let Some(content) = &file_content {
-        fingerprint["file_content"] = json!(content);
-    }
-    if cli.connection.is_some() {
-        // Machine-local input locations are not operation identity. Their exact
-        // bytes are already included above; a second client can supply its copy.
-        fn normalize_paths(value: &mut Value) {
-            if let Some(object) = value.as_object_mut() {
-                for (key, value) in object {
-                    if matches!(key.as_str(), "body_file" | "file") && !value.is_null() {
-                        *value = json!("<input-content>");
-                    } else {
-                        normalize_paths(value);
-                    }
-                }
-            }
-        }
-        normalize_paths(&mut fingerprint["command"]);
-    }
-    Ok(OperationInputs {
-        body_value,
+    let command = hosted::read_inputs(
+        cli,
+        graph,
+        Some(edit_in_editor),
+        imported.as_ref().map(|i| i.info.commit.as_str()),
+    )?;
+    Ok(DoltInputs {
+        command,
         imported,
-        file_content,
-        hash: digest(serde_json::to_vec(&fingerprint)?),
-        resolved_record: None,
         publication_revision: None,
     })
 }
 
-fn authorization_inputs(cli: &Cli) -> Result<OperationInputs> {
-    let (record, publication) = match &cli.command {
-        Cmd::Edit { id, .. }
-        | Cmd::Label {
-            command: LabelCommand::Move { id, .. },
-        } => (Some(id), None),
+fn authorization_inputs(cli: &Cli) -> Result<DoltInputs> {
+    let publication = match &cli.command {
         Cmd::Beads {
             command: command @ BeadsCommand::Publish(_),
-        } => (None, Some(command)),
-        _ => return operation_inputs(cli, None),
+        } => Some(command),
+        _ => None,
     };
+    if publication.is_none() && hosted::authorization_record(cli).is_none() {
+        return operation_inputs(cli, None);
+    }
 
     // These commands need a snapshot for authorization input. Opening for
     // writes can run recovery, so inspect the committed revision read-only.
@@ -205,7 +83,8 @@ fn authorization_inputs(cli: &Cli) -> Result<OperationInputs> {
     let revision = store.head(cli.proposal.as_deref().unwrap_or("main"))?;
     if let Some(command) = publication {
         let mut inputs = operation_inputs(cli, None)?;
-        inputs.hash = crate::beads::publication_fingerprint(command, actor(cli)?, &revision)?;
+        inputs.command.hash =
+            crate::beads::publication_fingerprint(command, actor(cli)?, &revision)?;
         inputs.publication_revision = Some(revision);
         return Ok(inputs);
     }
@@ -213,7 +92,7 @@ fn authorization_inputs(cli: &Cli) -> Result<OperationInputs> {
     let graph = store.graph_at(&revision)?;
     drop(store);
     let mut inputs = operation_inputs(cli, Some(&graph))?;
-    inputs.resolved_record = record.map(|id| graph.resolve(id)).transpose()?;
+    inputs.command.bind_record(cli, Some(&graph))?;
     Ok(inputs)
 }
 
@@ -222,7 +101,7 @@ fn authorize_command(cli: &Cli, authorization: &Authorization<'_>, op: &str) -> 
         return Ok(cli.role);
     }
     let inputs = operation_inputs(cli, None)?;
-    authorization.role(op, &inputs.hash, cli.dry_run, None)
+    authorization.role(op, &inputs.command.hash, cli.dry_run, None)
 }
 
 fn authorize_import(
@@ -233,21 +112,27 @@ fn authorize_import(
     Ok(())
 }
 
-fn proposal_name(s: &Store, input: &str) -> Result<String> {
-    if s.branches()?.contains(&input.to_string()) && input.starts_with("proposal/") {
-        Ok(input.into())
-    } else {
-        bail!("unknown proposal {input}; use proposals")
-    }
+/// Run a parsed command against the host's opened store and work-reference adapter.
+/// The host supplies the tenant and retains the backend's operation lock or transaction.
+/// Human and controller claims require a credential when a verifier is present.
+/// Read responses carry consumption information for the host's event log.
+pub fn run_on_store(
+    cli: &Cli,
+    store: &dyn KnowledgeStore,
+    work: &dyn Adapter,
+    tenant: &TenantId,
+    verifier: Option<&dyn CredentialVerifier>,
+    credential: Option<&[u8]>,
+) -> Result<Value> {
+    hosted::run(cli, store, work, tenant, verifier, credential)
 }
+
 pub fn run(cli: &Cli) -> Result<Value> {
     run_with_verifier(cli, &DEFAULT_TENANT, None, None)
 }
 
-/// Run a command for the embedding host's tenant, with an optional verifier
-/// and opaque credential. Local and shared Dolt serve only `DEFAULT_TENANT`.
-/// Human and controller claims require verification when a verifier is present.
-/// Scrolls receives the credential only through this entry point.
+/// Run a command on local or shared Dolt with an optional verifier and credential.
+/// Dolt serves only `DEFAULT_TENANT`. Use [`run_on_store`] for an opened backend.
 pub fn run_with_verifier(
     cli: &Cli,
     tenant: &TenantId,
@@ -255,22 +140,7 @@ pub fn run_with_verifier(
     credential: Option<&[u8]>,
 ) -> Result<Value> {
     Store::require_tenant(tenant)?;
-    credential::check_controller(cli.role, verifier, cli.command.moves_label())?;
-    let authorization = match verifier {
-        Some(verifier) if cli.role != Role::Agent => Authorization::Credentialed {
-            tenant,
-            actor: actor(cli)?,
-            role: cli.role,
-            verifier,
-            credential: credential
-                .context("credential_required: claimed role requires a credential")?,
-        },
-        _ => Authorization::Cooperative(cli.role),
-    };
-    let op = cli
-        .op_id
-        .clone()
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let (authorization, op) = hosted::authorize(cli, tenant, verifier, credential)?;
     if let Cmd::Backup { command } = &cli.command {
         authorize_command(cli, &authorization, &op)?;
         return storage::backup::run(cli, command);
@@ -280,16 +150,7 @@ pub fn run_with_verifier(
     } else if matches!(cli.command, Cmd::Recover { .. }) {
         bail!("recover is a shared-store command; use --connection");
     }
-    if cli.command.moves_label() {
-        ensure!(
-            cli.role != Role::Agent,
-            "label moves require --role human or a verified controller"
-        );
-        ensure!(
-            cli.proposal.is_none(),
-            "label moves operate on main; omit --proposal"
-        );
-    }
+    hosted::check_label_move(cli)?;
     if let Cmd::Import { command } = &cli.command {
         if handles_markdown_import(command)? {
             return run_markdown_import(cli, command, &authorization, tenant, &op);
@@ -298,20 +159,7 @@ pub fn run_with_verifier(
             return run_source_import(cli, command, &authorization, tenant, &op);
         }
     }
-    if matches!(
-        cli.command,
-        Cmd::Ask { .. }
-            | Cmd::Answer { .. }
-            | Cmd::Accept { .. }
-            | Cmd::Supersede { .. }
-            | Cmd::Inbox { .. }
-            | Cmd::Doctrine { .. }
-            | Cmd::Stale
-    ) {
-        bail!(
-            "document-specific commands were removed in 0.2.0; use new/status/link with batch for coupled changes, or query --file; see docs/migration-0.2.md"
-        );
-    }
+    hosted::reject_removed(cli)?;
     let initial_schema = if let Cmd::Init { schema, .. } = &cli.command {
         let mut s = schema
             .as_ref()
@@ -360,20 +208,7 @@ pub fn run_with_verifier(
         context.role
     } else if authorization.requires_verification() {
         let inputs = authorization_inputs(cli)?;
-        let label_move = match &cli.command {
-            Cmd::Label {
-                command: LabelCommand::Move { name, to, .. },
-            } => Some(LabelMove {
-                record_id: inputs
-                    .resolved_record
-                    .as_deref()
-                    .context("missing label record")?,
-                label: name,
-                target_revision: to,
-            }),
-            _ => None,
-        };
-        let role = authorization.role(&op, &inputs.hash, cli.dry_run, label_move)?;
+        let role = inputs.command.verify(cli, &authorization, &op)?;
         prepared = Some(inputs);
         role
     } else {
@@ -428,11 +263,7 @@ pub fn run_with_verifier(
     } else {
         Store::open(&cli.store, &cli.dolt, init)?
     };
-    let branch = cli.proposal.as_deref().unwrap_or("main");
-    if cli.proposal.is_some() {
-        proposal_name(&store, branch)?;
-    }
-    KnowledgeStore::select_branch(&store, branch)?;
+    let branch = hosted::select_branch(cli, &store)?;
     let selected_format = store
         .one::<u32>("metadata", "schema")?
         .context("missing store format")?;
@@ -532,7 +363,7 @@ pub fn run_with_verifier(
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let result = json!({"schema_version":4,"store_id":store_id,"op_id":op});
         if cli.dry_run {
-            return wrap(&store, json!({"dry_run":true,"result":result}), branch);
+            return wrap(&store, dry_run_result(result), branch);
         }
         let mut changes = ChangeSet::from(Change::put("metadata", "schema", &4)?);
         if schema < 3 {
@@ -624,684 +455,139 @@ pub fn run_with_verifier(
         }
         return Ok(result);
     }
-    let mut graph = before.clone();
-    let info: Option<ImportInfo> = store.one("metadata", "import")?;
-    let routing = store
-        .one::<Value>("metadata", "routing")?
-        .unwrap_or(json!({}));
+
+    let metadata = ReadMetadata::load(&store)?;
     let inputs = match prepared {
         Some(inputs) => inputs,
         None => operation_inputs(cli, Some(&before))?,
     };
-    let OperationInputs {
-        body_value,
-        imported,
-        file_content,
-        hash,
-        resolved_record,
-        ..
-    } = inputs;
-    if let (Cmd::Edit { id, .. }, Some(record)) = (&cli.command, &resolved_record) {
-        ensure!(
-            before.resolve(id)? == *record,
-            "edit target changed after credential verification"
-        );
-    }
-    let context = cli.operation_context(tenant, &op, &hash, role)?;
+    let context = inputs.command.context(cli, tenant, &op, role, &before)?;
+    let audit = |revision: &str, consumed: &[String]| {
+        store.audit(
+            &cli.session,
+            cli.actor.as_deref().unwrap_or("reader"),
+            revision,
+            &serde_json::to_string(&cli.command)?,
+            consumed,
+        )
+    };
+    let command = KnowledgeCommand {
+        cli,
+        store: &store,
+        branch,
+        work: &local,
+        mode: if store.is_shared() {
+            Mode::Shared
+        } else {
+            Mode::Local
+        },
+        resolve_work: &|reference| Ok(local.resolve(reference)?.uri()),
+        audit: (!store.is_shared()).then_some(&audit),
+    };
     if matches!(cli.command, Cmd::Recover { resume: true, .. }) {
         return store.recover(&context);
     }
-    if cli.command.mutation() {
-        if let Some(result) = KnowledgeStore::receipt(&store, &op, &hash)? {
-            if let Some(record) = resolved_record
-                .as_ref()
-                .filter(|_| cli.command.moves_label())
-            {
-                ensure!(
-                    result["id"] == *record,
-                    "operation receipt is for a different label record"
-                );
-            }
-            return if store.is_shared() {
-                storage::shared_review::receipt_response(&store, result, branch)
-            } else {
-                wrap(&store, result, branch)
-            };
+    if matches!(cli.command, Cmd::Recover { .. } | Cmd::Import { .. }) {
+        if let Some(result) = command.replay(&before, &context, &inputs.command)? {
+            return Ok(result);
         }
-        if store.is_shared() && !cli.dry_run {
-            if let Some(result) = store.resume(&context, &before, &op, &hash)? {
-                return storage::shared_review::receipt_response(&store, result, branch);
-            }
+        if matches!(cli.command, Cmd::Recover { .. }) {
+            return store.recover(&context);
         }
-    }
-    if let Cmd::Label {
-        command:
-            LabelCommand::Move {
-                id,
-                name,
-                to,
-                expect,
-                expect_absent,
-            },
-    } = &cli.command
-    {
-        ensure!(
-            expect.is_some() != *expect_absent,
-            "label moves require exactly one of --expect or --expect-absent"
-        );
-        let id = match resolved_record {
-            Some(record) => record,
-            None => before.resolve(id)?,
-        };
-        let data = crate::label::move_to(&store, &id, name, to, expect.as_deref(), &context)?;
-        return wrap(&store, data, branch);
-    }
-    if matches!(cli.command, Cmd::Recover { .. }) {
-        return store.recover(&context);
-    }
-    if matches!(cli.command, Cmd::Review { .. }) {
-        return review(cli, &store, &before, &context);
-    }
-    if let Cmd::Import { .. } = &cli.command {
-        if branch != "main" {
-            bail!("import only operates on main")
-        }
-        let imported = imported.unwrap();
-        let bundled = crate::schema::Schema::default();
-        if before.schema.kinds != bundled.kinds || before.schema.relations != bundled.relations {
-            bail!(
-                "Liskov import requires the bundled knowledge schema; custom source adapters are outside this release"
-            );
-        }
-
-        if let Some(existing) = info {
-            if existing.commit != imported.info.commit
-                || existing.prefix != imported.info.prefix
-                || existing.repository != imported.info.repository
-            {
-                bail!("changed-source reimport is unsupported in v1; use a fresh store")
-            }
-            let result =
-                json!({"identical_replay":true,"import":existing,"op_id":op,"branch":branch});
-            if cli.dry_run {
-                return wrap(&store, json!({"dry_run":true,"result":result}), branch);
-            }
-            store.commit(
-                &receipt_changes(&context, &result)?,
-                "record identical import replay",
-                actor(cli)?,
-            )?;
-            return wrap(&store, result, branch);
-        }
-        if !graph.records.is_empty() {
-            bail!("initial import requires an empty store")
-        }
-        let result = json!({"import":imported.info,"op_id":op,"branch":"main"});
-        if cli.dry_run {
-            return wrap(&store, json!({"dry_run":true,"result":result}), branch);
-        }
-        let mut changes = ChangeSet::graph(&before, &imported.graph)?;
-        for f in &imported.files {
-            changes.push(Change::put("source_files", &f.path, f)?);
-        }
-        changes.push(Change::put("metadata", "import", &imported.info)?);
-        changes.push(Change::put("metadata", "routing", &imported.routing)?);
-        changes.push(Change::put(
-            "metadata",
-            "import_edges",
-            &imported.graph.edges.values().collect::<Vec<_>>(),
-        )?);
-        changes.extend(receipt_changes(&context, &result)?);
-        store.bootstrap(
-            &changes,
-            &format!("import {} by {}", imported.info.commit, actor(cli)?),
-            actor(cli)?,
-            &mut || Ok(()),
-        )?;
-        return wrap(&store, result, branch);
-    }
-    let who = cli.actor.as_deref().unwrap_or("reader");
-    use crate::mutation::Mutation;
-    let mut ops = match &cli.command {
-        Cmd::Batch { .. } => crate::mutation::parse(file_content.as_deref().unwrap())?,
-        Cmd::New(n) => {
-            let mut fields = crate::mutation::fields(&n.field)?;
-            // Envelope metadata is applied after creation, before validation below.
-            let mut r =
-                graph
-                    .schema
-                    .new_record(&n.kind, &n.title, body_value.as_deref().unwrap(), who)?;
-            if let Some(v) = &n.confidence {
-                r.confidence = v.clone();
-            }
-            if let Some(v) = n.review_every {
-                r.review_every = v;
-            }
-            for (k, v) in std::mem::take(&mut fields) {
-                r.fields[&k] = v;
-            }
-            r.owner = n.owner.clone().unwrap_or_else(|| who.into());
-            graph.records.insert(r.id.clone(), r.clone());
-            vec![]
-        }
-        Cmd::Edit {
-            id,
-            expect,
-            title,
-            owner,
-            field,
-            confidence,
-            review_every,
-            last_reviewed,
-            ..
-        } => vec![Mutation::Edit {
-            id: id.clone(),
-            expect: Some(*expect),
-            title: title.clone(),
-            body: body_value,
-            owner: owner.clone(),
-            fields: crate::mutation::fields(field)?,
-            confidence: confidence.clone(),
-            review_every: *review_every,
-            last_reviewed: last_reviewed.clone(),
-        }],
-        Cmd::Status { id, state, expect } => vec![Mutation::Status {
-            id: id.clone(),
-            state: state.clone(),
-            expect: Some(*expect),
-        }],
-        Cmd::Link {
-            from,
-            rel,
-            to,
-            why,
-            expect,
-            expect_to,
-        } => vec![Mutation::Link {
-            from: from.clone(),
-            rel: rel.clone(),
-            to: to.clone(),
-            why: why.clone(),
-            expect: Some(*expect),
-            expect_to: *expect_to,
-        }],
-        Cmd::Unlink {
-            from,
-            rel,
-            to,
-            expect,
-            expect_to,
-        } => vec![Mutation::Unlink {
-            from: from.clone(),
-            rel: rel.clone(),
-            to: to.clone(),
-            expect: Some(*expect),
-            expect_to: *expect_to,
-        }],
-        _ => vec![],
-    };
-    let mut affected = BTreeSet::new();
-    let mut result = json!({});
-    if !ops.is_empty() {
-        (graph, affected, result) = crate::mutation::apply(&before, &ops, who, &local)?;
-        for op in &mut ops {
-            if let Mutation::Status { id, .. } = op {
-                if let Some(h) = id.strip_prefix('$') {
-                    *id = result["handles"][h]
-                        .as_str()
-                        .context("missing batch handle")?
-                        .into();
-                }
-            }
-        }
-    } else if matches!(cli.command, Cmd::New(_)) {
-        affected = graph
-            .records
-            .keys()
-            .filter(|id| !before.records.contains_key(*id))
-            .cloned()
-            .collect();
-        result = json!({"id":affected.first()});
-    }
-    let config_change = if let Cmd::Schema {
-        command: SchemaCommand::Apply { expect, .. },
-    } = &cli.command
-    {
-        ensure_schema_revision(&before.schema, expect)?;
-        let mut configured = crate::schema::Schema::parse(file_content.as_deref().unwrap())?;
-        configured.resolve_pins(&graph)?;
-        graph.schema = configured;
-        result = json!({"schema_revision":graph.schema.revision(),"schema":graph.schema});
-        true
-    } else {
-        false
-    };
-    if cli.command.mutation() {
-        if matches!(cli.command, Cmd::New(_)) {
-            for id in &affected {
-                policy::extract_links(&mut graph, id, who, &local);
-            }
-        }
-        policy::validate_change(&before, &graph, &BTreeSet::new(), &local)?;
-        let guarded = crate::mutation::guards(
-            &before.schema,
+        return import_legacy(
+            cli,
+            &store,
             &before,
-            &graph,
-            &ops,
-            who,
-            context.role.name(),
-        )
-        .is_err();
-        let protected = config_change
-            || affected.iter().any(|id| {
-                graph
-                    .schema
-                    .protected(&graph.records[id], context.role.name())
-            })
-            || (guarded && context.role == Role::Agent);
-        if !protected && cli.proposal.is_none() {
-            crate::mutation::guards(
-                &before.schema,
-                &before,
-                &graph,
-                &ops,
-                who,
-                context.role.name(),
-            )?;
-        }
-        let mut target = branch.to_string();
-        let mut proposal = None;
-        if cli.proposal.is_some() {
-            let p = store
-                .proposals()?
-                .into_iter()
-                .find(|p| p.branch == branch)
-                .context("missing proposal metadata")?;
-            if p.status != "pending" {
-                bail!("proposal is {}; cannot append writes", p.status)
-            }
-        } else if protected {
-            target = format!("proposal/{}", uuid::Uuid::new_v4().simple());
-            proposal = Some(Proposal {
-                branch: target.clone(),
-                base: store.revision()?,
-                actor: who.into(),
-                status: "pending".into(),
-                reason: None,
-            });
-        }
-        if target == "main" {
-            let allocated = store.allocate_aliases(&before, &mut graph)?;
-            result = crate::store::alias_result(result, &allocated);
-            policy::validate_change(&before, &graph, &BTreeSet::new(), &local)?;
-        }
-        result["branch"] = json!(target);
-        result["op_id"] = json!(op);
-        result["records"] = json!(
-            affected
-                .iter()
-                .map(|id| (&graph.records[id].id, graph.records[id].revision))
-                .collect::<std::collections::BTreeMap<_, _>>()
+            &context,
+            branch,
+            metadata.import,
+            inputs.imported.context("missing legacy import input")?,
         );
-        if cli.dry_run {
-            return wrap(&store, json!({"dry_run":true,"result":result}), branch);
-        }
-        let mut changes = ChangeSet::graph(&before, &graph)?;
-        if config_change {
-            changes.push(Change::put("metadata", "ontology", &graph.schema)?);
-        }
-        let requirements = crate::mutation::requirements(&before, &graph, &ops)?;
-        if !requirements.is_empty() {
-            changes.push(Change::put(
-                "metadata",
-                &format!("guard:{}", digest(&op)),
-                &requirements,
-            )?);
-        }
-
-        if let Some(p) = &proposal {
-            changes.push(Change::put("metadata", &target, p)?);
-        }
-        changes.extend(receipt_changes(&context, &result)?);
-        let message = format!("{} by {who}", serde_json::to_string(&cli.command)?);
-        if let Some(p) = &proposal {
-            let result = store.propose(
-                &context,
-                ProposalWrite {
-                    changes: &changes,
-                    message: &message,
-                    target: &target,
-                    start: None,
-                    proposal: p,
-                    result: &result,
-                },
-            )?;
-            return if store.is_shared() {
-                storage::shared_review::receipt_response(&store, result, &target)
-            } else {
-                wrap(&store, result, &target)
-            };
-        }
-        store.commit(&changes, &message, who)?;
-        return wrap(&store, result, &target);
     }
-    let revision = store.revision()?;
-    let mut consumed = vec![];
-    let store_id: Option<String> = store.one("metadata", "store_id")?;
-    let reads = crate::read::View {
-        graph: &graph,
-        routing: &routing,
-        work: &local,
-        store_id: store_id.as_deref(),
-        actor: who,
-    };
-    let labelled = match &cli.command {
-        Cmd::Show {
-            id,
-            label: Some(name),
-            ..
-        } => Some(reads.at_label(&store, &revision, id, name)?),
-        _ => None,
-    };
-    let (revision, graph) = labelled
-        .as_ref()
-        .map_or((revision.as_str(), &graph), |target| {
-            (target.revision.as_str(), &target.graph)
-        });
-    let reads = crate::read::View { graph, ..reads };
-    let data = match &cli.command {
-        Cmd::List { filters } => {
-            let rows = reads.execute(crate::read::Operation::Records {
-                filters,
-                terms: None,
-                limit: usize::MAX,
-            })?;
-            if store.is_shared() {
-                consumed = rows
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|r| r["id"].as_str().map(str::to_owned))
-                    .collect();
-            }
-            rows
-        }
-        Cmd::Schema { command } => match command {
-            SchemaCommand::Show => reads.execute(crate::read::Operation::Schema)?,
-            SchemaCommand::Export => json!({"yaml":serde_yaml::to_string(&graph.schema)?}),
-            SchemaCommand::Validate { file } => {
-                let mut configured = crate::schema::Schema::parse(&fs::read_to_string(file)?)?;
-                configured.resolve_pins(graph)?;
-                let mut after = graph.clone();
-                after.schema = configured;
-                policy::validate_change(graph, &after, &BTreeSet::new(), &local)?;
-                json!({"valid":true,"schema_revision":after.schema.revision()})
-            }
-            SchemaCommand::Apply { .. } => unreachable!(),
-        },
-        Cmd::Query { file, path, at } => {
-            let expression: query::Expr = serde_yaml::from_str(&fs::read_to_string(file)?)?;
-            reads.execute(crate::read::Operation::Query {
-                expression: &expression,
-                actor: who,
-                paths: path,
-                at: at.as_deref(),
-            })?
-        }
-        Cmd::Show {
-            id,
-            provenance,
-            label,
-        } => {
-            let id = match &labelled {
-                Some(target) => target.id.clone(),
-                None => reads.resolve(id)?,
-            };
-            let mut data = reads.execute(crate::read::Operation::Document {
-                id: &id,
-                provenance: *provenance,
-            })?;
-            consumed.push(id);
-            if let Some(name) = label {
-                data["label"] = json!(name);
-                data["resolved_revision"] = json!(revision);
-            }
-            data
-        }
-        Cmd::Label {
-            command: LabelCommand::List { id },
-        } => {
-            let id = reads.resolve(id)?;
-            json!({"id":id,"labels":crate::label::list(&store, &id, revision)?})
-        }
-        Cmd::Search {
-            terms,
-            limit,
-            filters,
-        } => {
-            let rows = reads.execute(crate::read::Operation::Records {
-                filters,
-                terms: Some(terms),
-                limit: *limit,
-            })?;
-            consumed = rows
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|r| r["id"].as_str().map(str::to_owned))
-                .collect();
-            rows
-        }
-        Cmd::Walk {
-            id,
-            rel,
-            depth,
-            direction,
-            full,
-        } => reads.execute(crate::read::Operation::Walk {
-            id,
-            rel: rel.as_deref(),
-            depth: *depth,
-            direction: *direction,
-            full: *full,
-        })?,
-        Cmd::Context { id, bead, budget } => {
-            let packet = if let Some(reference) = bead {
-                let reference = local.resolve(reference)?.uri();
-                query::bead_packet(graph, &reference, &local, *budget)?
-            } else {
-                reads.execute(crate::read::Operation::Context {
-                    id: id.as_deref().context("missing context ID")?,
-                    budget: *budget,
-                })?
-            };
-            consumed = packet["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|v| v["id"].as_str().map(str::to_string))
-                .collect();
-            packet
-        }
-        Cmd::Prime { budget } => {
-            let packet = reads.execute(crate::read::Operation::Prime { budget: *budget })?;
-            consumed = graph.schema.pins.clone();
-            packet
-        }
-        Cmd::Proposals => json!(crate::read::proposals(&store)?),
-        Cmd::History { id } => {
-            let id = id.as_deref().map(|id| graph.resolve(id)).transpose()?;
-            json!(crate::read::history(&store, revision, id.as_deref())?)
-        }
-        Cmd::Lint => {
-            let mut lint = policy::lint(graph, &local);
-            lint.extend(policy::lint_routing(&routing));
-            let original_debt = info
-                .as_ref()
-                .map(|i| i.lint_debt.clone())
-                .unwrap_or_default();
-            let debt = store
-                .one::<BTreeSet<String>>("metadata", "validation_debt")?
-                .unwrap_or(original_debt);
-            json!({"errors":lint.difference(&debt).collect::<Vec<_>>(),"historical_debt":lint.intersection(&debt).collect::<Vec<_>>(),"warnings":[]})
-        }
-        Cmd::Consumed { for_session } => {
-            let path = store.root.join("consumed.jsonl");
-            let mut rows = vec![];
-            if path.exists() {
-                for line in fs::read_to_string(path)?.lines() {
-                    let row: Value = serde_json::from_str(line)
-                        .context("consumption audit damaged; preserve it before recovery")?;
-                    if for_session.as_ref().is_none_or(|s| row["session"] == *s) {
-                        rows.push(row)
-                    }
+    if let Cmd::Consumed { for_session } = &cli.command {
+        let revision = store.revision()?;
+        let _: Option<String> = store.one("metadata", "store_id")?;
+        let path = store.root.join("consumed.jsonl");
+        let mut rows = vec![];
+        if path.exists() {
+            for line in fs::read_to_string(path)?.lines() {
+                let row: Value = serde_json::from_str(line)
+                    .context("consumption audit damaged; preserve it before recovery")?;
+                if for_session.as_ref().is_none_or(|s| row["session"] == *s) {
+                    rows.push(row)
                 }
             }
-            json!(rows)
         }
-        _ => bail!("unsupported command"),
-    };
-    if store.is_shared()
-        && matches!(
-            cli.command,
-            Cmd::Walk { .. } | Cmd::Query { .. } | Cmd::Lint
-        )
-    {
-        // These operations evaluate the complete graph. Report that conservative
-        // input set rather than claiming an empty consumption set.
-        consumed = graph.records.keys().cloned().collect();
+        return Ok(wrap_at(json!(rows), branch, &revision));
     }
-    if !consumed.is_empty() && !store.is_shared() {
-        store.audit(
-            &cli.session,
-            who,
-            revision,
-            &serde_json::to_string(&cli.command)?,
-            &consumed,
-        )?;
-    }
-    let mut response = wrap_at(data, branch, revision);
-    if store.is_shared() {
-        response["consumed"] = json!({"store_id":store.one::<String>("metadata", "store_id")?, "revision":revision, "schema_revision":graph.schema.revision(), "records":consumed.iter().map(|id| (id, graph.records[id].revision)).collect::<std::collections::BTreeMap<_,_>>()});
-    }
-    Ok(response)
+    command.run(&before, &context, inputs.command, metadata)
 }
-fn review(
+
+fn import_legacy(
     cli: &Cli,
-    s: &Store,
-    main_graph: &Graph,
-    context: &crate::review::OperationContext,
+    store: &Store,
+    before: &Graph,
+    context: &OperationContext,
+    branch: &str,
+    info: Option<ImportInfo>,
+    imported: crate::import::Imported,
 ) -> Result<Value> {
+    if branch != "main" {
+        bail!("import only operates on main")
+    }
     let op = &context.op_id;
-    let Cmd::Review {
-        action,
-        branch: arg,
-        reason,
-        review_token,
-    } = &cli.command
-    else {
-        unreachable!()
-    };
-    let action = action.as_str();
-    let arg = arg.as_deref();
-    let reason = reason.as_deref();
-    if action != "accept" && review_token.is_some() {
-        bail!("--review-token is only valid for review accept; omit it for inspection or rejection")
+    let bundled = crate::schema::Schema::default();
+    if before.schema.kinds != bundled.kinds || before.schema.relations != bundled.relations {
+        bail!(
+            "Liskov import requires the bundled knowledge schema; custom source adapters are outside this release"
+        );
     }
-    let deciding = action == "accept" || action == "reject";
-    let name = proposal_name(
-        s,
-        if deciding {
-            arg.context("review accept|reject requires a proposal branch")?
-        } else {
-            if arg.is_some() {
-                bail!("review BRANCH takes one positional argument")
-            }
-            action
-        },
-    )?;
-    let mut proposal = s
-        .proposals()?
-        .into_iter()
-        .find(|p| p.branch == name)
-        .context("proposal metadata missing")?;
-    if !deciding {
-        let mut data = crate::read::proposal_detail(s, &name)?;
-        if proposal.status == "pending" {
-            let reviewed_main =
-                s.graph_at(data["main_revision"].as_str().context("main revision")?)?;
-            let old = s.graph_at(data["base_revision"].as_str().context("base revision")?)?;
-            let proposed = s.graph_at(
-                data["proposal_revision"]
-                    .as_str()
-                    .context("proposal revision")?,
-            )?;
-            let mut candidate = ChangeSet::graph(&old, &proposed)?.candidate(&reviewed_main)?;
-            candidate.import_members.extend(proposed.import_members);
-            if proposed.schema != old.schema {
-                candidate.schema = proposed.schema;
-            }
-            let allocated = s.allocate_aliases(&reviewed_main, &mut candidate)?;
-            data = crate::store::alias_result(data, &allocated);
+
+    if let Some(existing) = info {
+        if existing.commit != imported.info.commit
+            || existing.prefix != imported.info.prefix
+            || existing.repository != imported.info.repository
+        {
+            bail!("changed-source reimport is unsupported in v1; use a fresh store")
         }
-        let mut response = wrap(s, data.clone(), &name)?;
-        response["revision"] = data["proposal_revision"].clone();
-        return Ok(response);
+        let result = json!({"identical_replay":true,"import":existing,"op_id":op,"branch":branch});
+        if cli.dry_run {
+            return wrap(store, dry_run_result(result), branch);
+        }
+        store.commit(
+            &receipt_changes(context, &result)?,
+            "record identical import replay",
+            actor(cli)?,
+        )?;
+        return wrap(store, result, branch);
     }
-    if cli.proposal.is_some() {
-        bail!("review decisions run from main; omit --proposal")
+    if !before.records.is_empty() {
+        bail!("initial import requires an empty store")
     }
-    if context.role != Role::Human {
-        bail!("proposal review decisions require --role human; agent actors cannot accept")
+    let result = json!({"import":imported.info,"op_id":op,"branch":"main"});
+    if cli.dry_run {
+        return wrap(store, dry_run_result(result), branch);
     }
-    if proposal.status != "pending" {
-        bail!("proposal is already {}", proposal.status)
+    let mut changes = ChangeSet::graph(before, &imported.graph)?;
+    for f in &imported.files {
+        changes.push(Change::put("source_files", &f.path, f)?);
     }
-    let who = actor(cli)?;
-    if action == "reject" {
-        let reason = reason
-            .filter(|r| !r.trim().is_empty())
-            .context("review reject requires --reason")?;
-        proposal.status = "rejected".into();
-        proposal.reason = Some(reason.into());
-        let result = json!({"proposal":proposal,"op_id":op});
-        let result = s.reject(context, &proposal, &result)?;
-        return if s.is_shared() && !cli.dry_run {
-            storage::shared_review::receipt_response(s, result, &name)
-        } else {
-            wrap(s, result, &name)
-        };
-    }
-    let base = s.head("main")?;
-    let proposal_revision = s.head(&name)?;
-    let token = review_token.as_deref().with_context(|| {
-        format!(
-            "review accept requires --review-token; run scrolls review {name} and pass its token"
-        )
-    })?;
-    crate::review_token::ReviewToken::require_current(
-        token,
-        &proposal.branch,
-        &base,
-        &proposal_revision,
+    changes.push(Change::put("metadata", "import", &imported.info)?);
+    changes.push(Change::put("metadata", "routing", &imported.routing)?);
+    changes.push(Change::put(
+        "metadata",
+        "import_edges",
+        &imported.graph.edges.values().collect::<Vec<_>>(),
+    )?);
+    changes.extend(receipt_changes(context, &result)?);
+    store.bootstrap(
+        &changes,
+        &format!("import {} by {}", imported.info.commit, actor(cli)?),
+        actor(cli)?,
+        &mut || Ok(()),
     )?;
-    let result = s.accept(
-        context,
-        main_graph,
-        &proposal,
-        (&base, &proposal_revision),
-        &mut || validate_merged_review(s, main_graph, who, context.role),
-    )?;
-    wrap(s, result, "main")
+    wrap(store, result, branch)
 }
-
-fn ensure_schema_revision(schema: &crate::schema::Schema, expect: &str) -> Result<()> {
-    if schema.revision() != expect {
-        bail!("stale schema revision; run schema show and retry with a fresh --op-id");
-    }
-    Ok(())
-}
-
 // A shared import retains one locked SQL connection from its first base read
 // through publication. Local imports keep their existing read/build/write path.
 enum ImportStore<'a> {

@@ -82,9 +82,10 @@ and one operation receipt. Any review requirement routes the whole batch to a
 proposal. Ownership comes from pre-change records and relationships; review
 checks the current main graph and persisted original ownership requirements.
 Standalone Scrolls uses cooperative human and agent roles for attribution and
-policy. Hosts call `scrolls::app::run_with_verifier` with a
-`scrolls::credential::CredentialVerifier` and opaque credential bytes. The
-verifier receives the actor, role claim, operation ID, request fingerprint and
+policy. Hosts can supply a `scrolls::credential::CredentialVerifier` and opaque
+credential bytes to `scrolls::app::run_on_store`. A host using Dolt can supply
+the same credentials through `scrolls::app::run_with_verifier`. The verifier
+receives the tenant, actor, role claim, operation ID, request fingerprint and
 dry-run flag. Label moves also supply the canonical record ID, label and target
 revision. The verifier is scoped to the destination store. It confirms the
 role claim for the request or returns a typed refusal. Scrolls uses the
@@ -163,12 +164,36 @@ lowercase letter or digit, followed by lowercase letters, digits or hyphens.
 Dolt derive it from the backend, including for stores created by previous
 versions. `doctor` reports it without a persisted tenant field.
 
-The standalone command adapter uses `DEFAULT_TENANT`. Embedding hosts supply
-their tenant to `app::run_with_verifier`, which checks the Dolt scope before
-opening the store. The credential verifier receives that tenant with the
-operation. Engine operations with an explicit tenant check it against the
-opened store before reading or writing. Calls on a store handle without a
-separate tenant argument use the handle's scope.
+The standalone command adapter opens Dolt using `DEFAULT_TENANT`.
+`app::run_with_verifier` accepts an explicit tenant and checks that Dolt serves
+it before opening the store. A host that has already opened a backend calls
+`app::run_on_store` with a parsed `cli::Cli`, its `KnowledgeStore`, its
+`work_ref::Adapter`, and its tenant. The host retains the store's operation
+lock or transaction as required by the trait. The engine checks that the store
+serves that tenant before reading it and prepares the credential fingerprint
+before any mutation.
+
+The two entry points share the implementation of `new`, `edit`, `status`,
+`link`, `unlink`, `batch`, `schema`, `query`, `list`, `show`, `label`,
+`search`, `walk`, `context`, `prime`, `proposals`, `review`, `history`,
+and `lint`. A hosted command supports the same role rules, `--proposal`,
+`--dry-run`, and `--op-id`. It takes body text from `--body`, `--body-file`,
+or piped standard input.
+
+Hosted stores refuse `init`, `migrate`, `backup`, `recover`, `beads`, `import`,
+`render`, `verify-export`, `serve`, `doctor`, `consumed`, and `--connection`.
+Opening an editor is also refused, including an implicit editor for an
+interactive `edit` without a body. Each hosted read returns a `consumed` object
+with the store ID, store revision, schema revision and record revisions. The
+host can record these in its event log, and the command writes no local audit
+file.
+
+During acceptance the backend exposes its uncommitted merged view to the
+engine's validation callback. Review checks the merged graph, import health,
+routing and each persisted `guard:` requirement whose row is absent from main.
+The backend publishes the accepted changes and operation receipt together after
+validation passes. The typed `ChangeSet` and the receipt helpers in `store`
+support that implementation.
 
 The Dolt backend lives in `src/storage.rs` and `src/storage/`. It owns SQL
 encoding, request sizing, branch checkout, transactions and the shared recovery

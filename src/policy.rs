@@ -263,7 +263,7 @@ fn same_rule(before: &Graph, after: &Graph, violation: &str) -> bool {
 /// Preserve the legacy persisted lint-debt identities while tolerating the
 /// complete imported field baseline. Migration and the public lint output retain
 /// their original first-field-error behavior; write refusals report every field.
-pub(crate) fn validate_bootstrap(
+pub fn validate_bootstrap(
     before: &Graph,
     after: &Graph,
     recorded_debt: &BTreeSet<String>,
